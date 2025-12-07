@@ -1,0 +1,306 @@
+# app.py
+import streamlit as st
+import pandas as pd
+import numpy as np
+import os
+import joblib
+from pathlib import Path
+
+# ML imports
+from sklearn.model_selection import train_test_split
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline, make_pipeline
+from xgboost import XGBClassifier
+from sklearn.metrics import classification_report, confusion_matrix
+
+# Optional shap
+try:
+    import shap
+    SHAP_AVAILABLE = True
+except Exception:
+    SHAP_AVAILABLE = False
+
+st.set_page_config(page_title="Student At-Risk Predictor", layout="wide")
+st.title("📊 Student Academic At-Risk Predictor — Demo")
+st.markdown("""
+Upload a CSV of student records (same columns as the UCI `student-mat.csv` / `student-por.csv`) 
+and the app will predict `at_risk` (1 = likely at risk) and show probability + explanations.
+""")
+
+MODEL_PATH = Path("student_atrisk_model.pkl")
+
+# ---------- utility: load or train fallback ----------
+@st.cache_data(show_spinner=False)
+def load_or_train_model(data_example: pd.DataFrame=None):
+    """Load model from disk or train a quick fallback model on provided df."""
+    if MODEL_PATH.exists():
+        model = joblib.load(MODEL_PATH)
+        return model, "loaded"
+    if data_example is None:
+        return None, "no_model"
+
+    df = data_example.copy()
+    # detect final grade
+    if 'G3' in df.columns:
+        df['final_grade'] = df['G3']
+    elif 'math score' in df.columns:
+        df['final_grade'] = df['math score']
+    elif all(c in df.columns for c in ['math score','reading score','writing score']):
+        df['final_grade'] = df[['math score','reading score','writing score']].mean(axis=1)
+    else:
+        raise ValueError("Cannot detect final grade for fallback training. Provide sample with G3 or math score.")
+
+    thr = df['final_grade'].quantile(0.25)
+    df['at_risk'] = (df['final_grade'] < thr).astype(int)
+
+    num_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    cat_cols = df.select_dtypes(include=['object','category']).columns.tolist()
+    for c in ['final_grade','at_risk','G1','G2','G3']:
+        if c in num_cols:
+            num_cols.remove(c)
+
+    numeric_transformer = Pipeline(steps=[
+        ('imputer', SimpleImputer(strategy='median')),
+        ('scaler', StandardScaler())
+    ])
+    try:
+        categorical_transformer = Pipeline(steps=[
+            ('imputer', SimpleImputer(strategy='most_frequent')),
+            ('onehot', OneHotEncoder(handle_unknown='ignore', sparse_output=False))
+        ])
+    except TypeError:
+        categorical_transformer = Pipeline(steps=[
+            ('imputer', SimpleImputer(strategy='most_frequent')),
+            ('onehot', OneHotEncoder(handle_unknown='ignore', sparse=False))
+        ])
+
+    preprocessor = ColumnTransformer(transformers=[
+        ('num', numeric_transformer, num_cols),
+        ('cat', categorical_transformer, cat_cols)
+    ], remainder='drop')
+
+    model = make_pipeline(preprocessor,
+                          XGBClassifier(use_label_encoder=False, eval_metric='logloss', n_estimators=80, random_state=42))
+
+    X = df[num_cols + cat_cols]
+    y = df['at_risk']
+    if y.nunique() < 2:
+        median = df['final_grade'].median()
+        y = (df['final_grade'] < median).astype(int)
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.20, stratify=y, random_state=42)
+    model.fit(X_train, y_train)
+
+    joblib.dump(model, MODEL_PATH)
+    return model, "trained"
+
+# ---------- safe predict helper ----------
+def safe_predict_on_df_with_debug(model, df):
+    """
+    Try to extract expected columns from fitted preprocessor and align df.
+    Returns preds, probs, debug_info or raises RuntimeError(debug_info).
+    """
+    debug = {}
+    df2 = df.copy()
+
+    expected_cols = None
+    try:
+        step_names = list(model.named_steps.keys())
+        preproc = model.named_steps[step_names[0]]
+        expected = []
+        for name, trans, cols in preproc.transformers_:
+            if isinstance(cols, (list, tuple, np.ndarray)):
+                expected.extend(list(cols))
+        seen = set()
+        expected_cols = [c for c in expected if not (c in seen or seen.add(c))]
+        if len(expected_cols) == 0:
+            expected_cols = None
+    except Exception as ex:
+        expected_cols = None
+        debug['extract_error'] = str(ex)
+
+    debug['expected_sample'] = expected_cols[:50] if expected_cols else None
+    debug['uploaded_sample'] = list(df2.columns)[:200]
+
+    if expected_cols:
+        missing = [c for c in expected_cols if c not in df2.columns]
+        debug['missing_count'] = len(missing)
+        debug['missing_sample'] = missing[:50]
+        for c in missing:
+            df2[c] = np.nan
+        try:
+            df2 = df2.reindex(columns=expected_cols)
+            debug['reindex_ok'] = True
+        except Exception as ex:
+            debug['reindex_ok'] = False
+            debug['reindex_error'] = str(ex)
+    else:
+        debug['missing_count'] = "unknown"
+
+    try:
+        preds = model.predict(df2)
+        probs = model.predict_proba(df2)[:,1]
+        debug['predict_ok'] = True
+        return preds, probs, debug
+    except Exception as e:
+        debug['predict_ok'] = False
+        debug['predict_error'] = str(e)
+        raise RuntimeError(debug)
+
+# ---------- UI: Upload CSV ----------
+st.header("1) Upload students CSV")
+uploaded = st.file_uploader("Upload a CSV file (use same columns as dataset e.g. school, sex, age, G1,G2,G3, etc.)", type=['csv'])
+if st.button("Show example required columns"):
+    st.info("Example columns: school,sex,age,address,famsize,Pstatus,Medu,Fedu,Mjob,Fjob,reason,guardian,traveltime,studytime,failures,schoolsup,famsup,paid,activities,nursery,higher,internet,romantic,famrel,freetime,goout,Dalc,Walc,health,absences,G1,G2,G3")
+    st.stop()
+
+df_input = None
+if uploaded is not None:
+    try:
+        df_input = pd.read_csv(uploaded)
+        st.success(f"Loaded CSV — {df_input.shape[0]} rows, {df_input.shape[1]} columns")
+        st.dataframe(df_input.head(5))
+    except Exception as e:
+        st.error(f"Could not read CSV: {e}")
+        st.stop()
+else:
+    st.info("Upload a CSV to enable predictions. Alternatively, click 'Use sample dataset' to demo.")
+    if st.button("Use sample dataset (mat)"):
+        sample_paths = [
+            "sample_students.csv",
+            "student-mat.csv",
+            "/kaggle/input/d/uciml/student-alcohol-consumption/student-mat.csv",
+            "/kaggle/input/student-alcohol-consumption/student-mat.csv"
+        ]
+        for p in sample_paths:
+            if os.path.exists(p):
+                df_input = pd.read_csv(p)
+                st.success(f"Loaded sample from {p}")
+                st.dataframe(df_input.head(5))
+                break
+        if df_input is None:
+            st.warning("Sample file not found in these locations. Upload your CSV instead.")
+
+if df_input is None:
+    st.stop()
+
+# ---------- Load or train model ----------
+with st.spinner("Loading model..."):
+    model, status = load_or_train_model(df_input)
+if model is None:
+    st.error("No model could be loaded or trained. Provide a CSV with G3 or math score columns.")
+    st.stop()
+else:
+    st.success(f"Model status: {status}")
+
+# ---------- Make predictions ----------
+st.header("2) Predictions")
+try:
+    preds, probs, debug_info = safe_predict_on_df_with_debug(model, df_input)
+    st.success("Prediction succeeded using saved/trained model.")
+    st.write("Debug info (sample):")
+    st.write(debug_info)
+except Exception as e:
+    st.warning("Model could not predict on uploaded data directly. Attempting fallback training.")
+    try:
+        # show debug if present
+        if isinstance(e, RuntimeError) and len(e.args) > 0:
+            st.write("Debug:", e.args[0])
+        else:
+            st.write("Prediction error:", str(e))
+    except Exception:
+        st.write("Prediction error (could not extract details).")
+
+    # fallback train
+    try:
+        model, status = load_or_train_model(df_input)
+        st.success(f"Model status after fallback training: {status}")
+        preds, probs, debug_info_fb = safe_predict_on_df_with_debug(model, df_input)
+        st.write("Fallback debug info (sample):")
+        st.write(debug_info_fb)
+    except Exception as ee:
+        st.error("Fallback training/prediction also failed: " + str(ee))
+        st.stop()
+
+# build result
+result = df_input.copy()
+result['at_risk_pred'] = preds
+result['at_risk_prob'] = np.round(probs,4)
+
+st.write("Predictions sample:")
+st.dataframe(result.head(10))
+
+st.write("Predicted at-risk distribution:")
+dist = result['at_risk_pred'].value_counts().rename_axis('at_risk').reset_index(name='counts')
+st.bar_chart(dist.set_index('at_risk'))
+
+csv = result.to_csv(index=False).encode('utf-8')
+st.download_button("Download predictions CSV", csv, "predictions.csv", "text/csv")
+
+# ---------- Metrics (only after preds exist) ----------
+st.header("3) If your CSV contains actual final grade (G3) we can show metrics")
+if 'G3' in df_input.columns or 'final_grade' in df_input.columns or 'math score' in df_input.columns:
+    if 'G3' in df_input.columns:
+        final_col = 'G3'
+    elif 'final_grade' in df_input.columns:
+        final_col = 'final_grade'
+    else:
+        final_col = 'math score'
+
+    thr = df_input[final_col].quantile(0.25)
+    actual = (df_input[final_col] < thr).astype(int)
+
+    st.write("Threshold used for 'actual' at-risk (25% quantile):", float(thr))
+    st.text("Classification Report (pred vs actual):")
+    try:
+        report = classification_report(actual, result['at_risk_pred'], digits=4, output_dict=True)
+        st.json(report)
+    except Exception as cre:
+        st.write("Could not compute classification report:", cre)
+
+    try:
+        labels = np.unique(np.concatenate([actual.values, result['at_risk_pred'].values]))
+        labels = [int(x) for x in labels]
+
+        cm = confusion_matrix(actual, result['at_risk_pred'], labels=labels)
+
+        idx = [f'actual_{l}' for l in labels]
+        cols = [f'pred_{l}' for l in labels]
+        cm_df = pd.DataFrame(cm, index=idx, columns=cols)
+        st.write("Confusion Matrix:")
+        st.write(cm_df)
+    except Exception as cm_exc:
+        st.error("Could not compute confusion matrix: " + str(cm_exc))
+
+# ---------- Optional SHAP ----------
+if st.checkbox("Show SHAP explanations (may be slow)", value=False):
+    if not SHAP_AVAILABLE:
+        st.warning("SHAP library not available in environment.")
+    else:
+        try:
+            pipeline = model
+            xgb = pipeline.named_steps[list(pipeline.named_steps.keys())[-1]]
+            pre = pipeline.named_steps[list(pipeline.named_steps.keys())[0]]
+            X_trans = pre.transform(df_input)
+            explainer = shap.TreeExplainer(xgb)
+            Xs = X_trans[:200]
+            shap_values = explainer.shap_values(Xs)
+            try:
+                num_features = pre.transformers_[0][2]
+                cat_pipe = pre.transformers_[1][1]
+                ohe = cat_pipe.named_steps['onehot']
+                cat_cols = pre.transformers_[1][2]
+                cat_names = list(ohe.get_feature_names_out(cat_cols))
+                feat_names = list(num_features) + cat_names
+            except Exception:
+                feat_names = None
+            st.write("SHAP summary plot (first 200 rows):")
+            shap.summary_plot(shap_values, Xs, feature_names=feat_names, show=False)
+            st.pyplot(bbox_inches='tight')
+        except Exception as se:
+            st.error("SHAP explanation failed: " + str(se))
+
+st.markdown("---")
+st.markdown("**Notes:** Model loaded from `student_atrisk_model.pkl` if present. If not present, a quick model is trained on your uploaded CSV using a quantile-based at-risk label (bottom 25%). For production demos, pre-train and place the pipeline as `student_atrisk_model.pkl` alongside the app for stable results.")
